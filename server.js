@@ -3557,7 +3557,8 @@ app.post('/lbct/appointments', async function(req, res) {
   var password = req.body && req.body.password;
   var reqCookie = (req.body && req.body.cookie) || "";
   var containerFilter = String((req.body && req.body.container) || "").trim().toUpperCase();
-  var compact = !!(req.body && req.body.compact);
+  // v7-slim: 默认就返回精简字段（兼容尚未重启的旧 Worker/DO 任务）；只有显式 compact:false 才回完整原始对象
+  var compact = !(req.body && req.body.compact === false);
   if (!username || !password) return res.status(400).json({ error: 'username and password required' });
   try {
     var client = await getValidLbctClient(username, password, false);
