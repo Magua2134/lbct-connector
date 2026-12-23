@@ -15,6 +15,7 @@ const express = require('express');
 const cors = require('cors');
 const compression = require('compression');
 const https = require('https');
+const CONNECTOR_VERSION = '2026-12-22-v7-slim';
 
 // 2Captcha 客户端 (用于 LBCT reCAPTCHA v2 自动打码)
 const { TwoCaptchaClient } = require('./2captcha');
@@ -2833,6 +2834,31 @@ app.use(compression());
 app.use(cors());
 app.use(express.json());
 
+// v7-slim: LBCT 预约对象白名单投影，只保留 Worker 归一化/状态判断/getBooking/空柜确认所需字段
+function compactLbctAppointment(a) {
+  if (!a || typeof a !== 'object') return a;
+  var out = {};
+  var keys = [
+    'TruckVisitAppointmentGkey', 'TruckVisitAppt_Id', 'TruckVisitApptId',
+    'GateAppt_Id', 'GateApptId', 'GateApptCon_Id', 'GateApptConId',
+    'Gkey', 'TranscationType', 'TransactionType', 'ContainerId', 'ContainerId1',
+    'EquipmentTypeId1', 'FullType', 'Status', 'State', 'LicensePlateNumber',
+    'LineOperator', 'TruckVisitAppointmentNumber', 'Number', 'AppointmentNo',
+    'AppointmentDateTime', 'IsMemberOfDualAppointments'
+  ];
+  for (var i = 0; i < keys.length; i++) {
+    if (a[keys[i]] !== undefined) out[keys[i]] = a[keys[i]];
+  }
+  if (a.TimeSlot && typeof a.TimeSlot === 'object') {
+    out.TimeSlot = {};
+    if (a.TimeSlot.StartDate !== undefined) out.TimeSlot.StartDate = a.TimeSlot.StartDate;
+    if (a.TimeSlot.EndDate !== undefined) out.TimeSlot.EndDate = a.TimeSlot.EndDate;
+  }
+  if (a.EquipmentType && a.EquipmentType.IsoId) out.EquipmentType = { IsoId: a.EquipmentType.IsoId };
+  if (a.ContainerEquipmentType && a.ContainerEquipmentType.IsoId) out.ContainerEquipmentType = { IsoId: a.ContainerEquipmentType.IsoId };
+  return out;
+}
+
 // API Key 安全验证（支持 x-api-key 和 X-Connector-API-Key 两种 header）
 const API_KEY = process.env.CONNECTOR_API_KEY || '';
 app.use(function(req, res, next) {
@@ -2848,7 +2874,7 @@ app.use(function(req, res, next) {
 
 // 1. Health check
 app.get('/health', function(req, res) {
-  res.json({ ok: true, timestamp: Date.now(), version: "2026-08-02-v6" });
+  res.json({ ok: true, timestamp: Date.now(), version: CONNECTOR_VERSION });
 });
 
 // 2. Login with credentials
@@ -3524,11 +3550,13 @@ app.post('/lbct/validate', async function(req, res) {
   }
 });
 
-// L3: 查询已有预约
+// L3: 查询已有预约（v7-slim：支持 container 过滤 + compact 精简字段，避免每次回传全量原始对象）
 app.post('/lbct/appointments', async function(req, res) {
   var username = req.body && req.body.username;
   var password = req.body && req.body.password;
   var reqCookie = (req.body && req.body.cookie) || "";
+  var containerFilter = String((req.body && req.body.container) || "").trim().toUpperCase();
+  var compact = !!(req.body && req.body.compact);
   if (!username || !password) return res.status(400).json({ error: 'username and password required' });
   try {
     var client = await getValidLbctClient(username, password, false);
@@ -3541,6 +3569,13 @@ app.post('/lbct/appointments', async function(req, res) {
         list = await client.getExistingAppointments();
       } else throw e;
     }
+    list = Array.isArray(list) ? list : [];
+    if (containerFilter) {
+      list = list.filter(function(a) {
+        return String((a && a.ContainerId) || "").trim().toUpperCase() === containerFilter;
+      });
+    }
+    if (compact) list = list.map(compactLbctAppointment);
     var resp = { success: true, appointments: list };
     // 如果客户端的 cookie 和当前不一样，返回新 cookie（让 Worker 同步更新 DB）
     if (client.cookieStr && client.cookieStr !== reqCookie) {
@@ -3553,7 +3588,7 @@ app.post('/lbct/appointments', async function(req, res) {
   }
 });
 
-// L4: 查询可用 slot (V3版本：强制返回所有调试信息，带版本号验证)
+// L4: 查询可用 slot（v7-slim：默认只返回关键 slots；debug=1 才带调试信息）
 app.post('/lbct/slots', async function(req, res) {
   var username = req.body && req.body.username;
   var password = req.body && req.body.password;
@@ -3561,6 +3596,7 @@ app.post('/lbct/slots', async function(req, res) {
   var date = req.body && req.body.date;
   var bookingType = (req.body && req.body.bookingType) || "DI";
   var reqCookie = (req.body && req.body.cookie) || "";
+  var debug = !!(req.body && req.body.debug);
   if (!username || !password) return res.status(400).json({ connectorVersion: "V3-20260730b", error: 'username and password required' });
   if (!container || !date) return res.status(400).json({ connectorVersion: "V3-20260730b", error: 'container and date required' });
   try {
@@ -3576,6 +3612,7 @@ app.post('/lbct/slots', async function(req, res) {
     }
     var resp = {
       connectorVersion: "V3-20260730b",
+      slim: true,
       success: true,
       slots: map,
       slotCount: Object.keys(map || {}).length,
@@ -3583,27 +3620,28 @@ app.post('/lbct/slots', async function(req, res) {
       date: date,
       bookingType: bookingType
     };
-    // 始终返回调试信息（不管请求是否带debug参数）
-    if (client._lastDebugInfo) resp.debugInfo = client._lastDebugInfo;
-    if (client._lastRawResult !== undefined) {
-      if (typeof client._lastRawResult === "string") {
-        resp.rawResponse = scrubLog(client._lastRawResult, 3000);
-      } else {
-        resp.rawResponse = scrubLog(JSON.stringify(client._lastRawResult), 3000);
+    // 默认不返回调试大字段（debugInfo/allSlotDetails/rawResponse/rawSlots），仅 debug=1 时附带
+    if (debug) {
+      if (client._lastDebugInfo) resp.debugInfo = client._lastDebugInfo;
+      if (client._lastRawResult !== undefined) {
+        if (typeof client._lastRawResult === "string") {
+          resp.rawResponse = scrubLog(client._lastRawResult, 3000);
+        } else {
+          resp.rawResponse = scrubLog(JSON.stringify(client._lastRawResult), 3000);
+        }
       }
-    }
-    if (client._lastRawSlots) {
-      resp.rawSlots = client._lastRawSlots.map(function(s) {
-        // 只保留关键字段，避免payload过大
-        return {
-          Slot: s.Slot || s.slot || s.SlotName || s.Name || s.TimeSlot || "",
-          Date: s.Date || s.date || s.ApptDate || "",
-          StartDate: s.StartDate || s.startDate || "",
-          Openings: s.Openings !== undefined ? s.Openings : (s.openings !== undefined ? s.openings : null),
-          FakeId: s.FakeId || s.fakeId || s.FakeID || s.Id || s.id || "",
-          QuotaRuleGkey: s.QuotaRuleGkey || s.quotaRuleGkey || s.QuotaRuleGKey || s.gkey || ""
-        };
-      }).slice(0, 50);  // 最多返回前50个
+      if (client._lastRawSlots) {
+        resp.rawSlots = client._lastRawSlots.map(function(s) {
+          return {
+            Slot: s.Slot || s.slot || s.SlotName || s.Name || s.TimeSlot || "",
+            Date: s.Date || s.date || s.ApptDate || "",
+            StartDate: s.StartDate || s.startDate || "",
+            Openings: s.Openings !== undefined ? s.Openings : (s.openings !== undefined ? s.openings : null),
+            FakeId: s.FakeId || s.fakeId || s.FakeID || s.Id || s.id || "",
+            QuotaRuleGkey: s.QuotaRuleGkey || s.quotaRuleGkey || s.QuotaRuleGKey || s.gkey || ""
+          };
+        }).slice(0, 50);
+      }
     }
     // 如果客户端的 cookie 和当前不一样，返回新 cookie
     if (client.cookieStr && client.cookieStr !== reqCookie) {
@@ -3612,11 +3650,12 @@ app.post('/lbct/slots', async function(req, res) {
     res.json(resp);
   } catch (e) {
     var code = (e && e.code) || 500;
-    res.status(code).json({
+    var errResp = {
       connectorVersion: "V3-20260730b",
-      error: e.message || String(e),
-      stack: e.stack ? e.stack.split("\n").slice(0, 5).join(" | ") : ""
-    });
+      error: e.message || String(e)
+    };
+    if (debug && e.stack) errResp.stack = e.stack.split("\n").slice(0, 5).join(" | ");
+    res.status(code).json(errResp);
   }
 });
 
