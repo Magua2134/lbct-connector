@@ -2841,10 +2841,11 @@ function compactLbctAppointment(a) {
   var keys = [
     'TruckVisitAppointmentGkey', 'TruckVisitAppt_Id', 'TruckVisitApptId',
     'GateAppt_Id', 'GateApptId', 'GateApptCon_Id', 'GateApptConId',
-    'Gkey', 'TranscationType', 'TransactionType', 'ContainerId', 'ContainerId1',
-    'EquipmentTypeId1', 'FullType', 'Status', 'State', 'LicensePlateNumber',
-    'LineOperator', 'TruckVisitAppointmentNumber', 'Number', 'AppointmentNo',
-    'AppointmentDateTime', 'IsMemberOfDualAppointments'
+    'Gkey', 'TranscationType', 'TransactionType', 'TransactionCd', 'transactionType', 'TxType',
+    'ContainerId', 'ContainerId1', 'ContainerNum', 'ContainerId_Cd', 'CntrId', 'containerId',
+    'EquipmentTypeId1', 'FullType', 'Status', 'State', 'StatusCode', 'StatusCd', 'ApptStatus', 'status',
+    'LicensePlateNumber', 'LineOperator', 'TruckVisitAppointmentNumber', 'Number', 'AppointmentNo',
+    'AppointmentDateTime', 'IsMemberOfDualAppointments', 'VisitId', 'Visit_Id'
   ];
   for (var i = 0; i < keys.length; i++) {
     if (a[keys[i]] !== undefined) out[keys[i]] = a[keys[i]];
