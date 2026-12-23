@@ -15,7 +15,7 @@ const express = require('express');
 const cors = require('cors');
 const compression = require('compression');
 const https = require('https');
-const CONNECTOR_VERSION = '2026-12-22-v7-slim';
+const CONNECTOR_VERSION = '2026-12-22-v8-bugfix';
 
 // 2Captcha 客户端 (用于 LBCT reCAPTCHA v2 自动打码)
 const { TwoCaptchaClient } = require('./2captcha');
@@ -57,6 +57,38 @@ function scrubLog(text, maxLen) {
   // 限制长度
   if (maxLen > 0 && s.length > maxLen) s = s.substring(0, maxLen) + "...";
   return s;
+}
+
+// v8: LBCT 门户 Cloudflare 挑战页识别（避免把挑战 HTML 当正常页面/有效登录态）
+function isCfChallengeHtml(text) {
+  if (!text) return false;
+  var t = String(text).slice(0, 5000).toLowerCase();
+  return t.indexOf("just a moment") >= 0
+    || t.indexOf("cf-chl") >= 0
+    || t.indexOf("challenge-platform") >= 0
+    || t.indexOf("_cf_chl_opt") >= 0
+    || t.indexOf("cf_challenge") >= 0
+    || t.indexOf("cloudflare 人机验证") >= 0;
+}
+
+// v8: 从 LBCT 预约校验 HTML 中提取真正原因（旧逻辑只截前 200 字符，只剩外层 div 标签）
+function extractLbctValidationError(result) {
+  var raw = String(result === undefined || result === null ? "" : result);
+  var m = raw.match(/validation-summary-errors[^>]*>([\s\S]*?)<\/div>/i);
+  var s = (m && m[1] ? m[1] : raw)
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) s = "booking failed";
+  return scrubLog(s, 240);
 }
 
 // ============================================
@@ -2140,7 +2172,12 @@ class LBCTClientConnector {
 
     const ct = curResp.headers.get("Content-Type") || "";
     if (ct.indexOf("json") !== -1) return await curResp.json();
-    return await curResp.text();
+    const textBody = await curResp.text();
+    if (isCfChallengeHtml(textBody)) {
+      console.log("[LBCT] ⚠️ Cloudflare challenge detected (cf_challenge)");
+      throw { code: 409, cfChallenge: true, message: "cf_challenge: LBCT 门户触发 Cloudflare 人机验证" };
+    }
+    return textBody;
   }
 
   _accumulateCookies(resp) {
@@ -2366,6 +2403,7 @@ class LBCTClientConnector {
   }
 
   async validateCookie() {
+    this._cfChallenge = false;
     try {
       console.log("[LBCT] validateCookie: GET /ViewMyList with cookie_len=" + (this.cookieStr ? this.cookieStr.length : 0));
       var html = await this.call("GET", "/ViewMyList");
@@ -2375,13 +2413,19 @@ class LBCTClientConnector {
       if (html.indexOf("window.location.href") !== -1 && html.length < 1500) { console.log("[LBCT] validateCookie: ❌ redirect loop detected (window.location.href)"); this.lastCookieInvalidReason = "redirect loop"; return false; }
       if (html.indexOf("LoginWithUrl/_returnUrl_") !== -1 && html.length < 1500) { console.log("[LBCT] validateCookie: ❌ redirected back to login"); this.lastCookieInvalidReason = "redirected back to login"; return false; }
       if (html.indexOf("loginBoxLogin") !== -1 && html.indexOf("g-recaptcha") !== -1) { console.log("[LBCT] validateCookie: ❌ still on login page with captcha"); this.lastCookieInvalidReason = "still on login page with reCAPTCHA (login rejected)"; return false; }
+      if (isCfChallengeHtml(html)) { console.log("[LBCT] validateCookie: ❌ Cloudflare challenge page"); this.lastCookieInvalidReason = "cloudflare challenge"; return false; }
       this.extractCsrf(html);
       this.lastCookieInvalidReason = "";
       console.log("[LBCT] validateCookie: ✅ Cookie valid (html_len=" + html.length + ")");
       return true;
     } catch(e) {
       console.log("[LBCT] validateCookie: ❌ Exception:", e.message);
-      this.lastCookieInvalidReason = "exception: " + (e.message || String(e));
+      if (e && e.cfChallenge) {
+        this._cfChallenge = true;
+        this.lastCookieInvalidReason = "cloudflare challenge";
+      } else {
+        this.lastCookieInvalidReason = "exception: " + (e.message || String(e));
+      }
       return false;
     }
   }
@@ -2640,14 +2684,16 @@ class LBCTClientConnector {
     if (this.extractedCsrf) fd.__RequestVerificationToken = this.extractedCsrf;
     else if (this.csrfToken) fd.__RequestVerificationToken = this.csrfToken;
 
-    var result = await this.call("POST", "/Appointments/_DoCreateAppointmentByType", fd, "form");
+    // v8: 补齐 AJAX 头（与 Worker 直连路径一致），否则 LBCT 返回整页 HTML 校验页而非业务响应
+    var bookHeaders = { "X-Requested-With": "XMLHttpRequest", "Accept": "application/json, text/javascript, */*; q=0.01" };
+    var result = await this.call("POST", "/Appointments/_DoCreateAppointmentByType", fd, "form", bookHeaders);
     if (typeof result === "string") {
       if (result.indexOf("success") !== -1) {
         var m = result.match(/#(\d+)/);
         return { apptNo: m?m[1]:"N/A", time: date+" "+time, date, confirmed: true };
       }
       if (result.indexOf("Duplicate") !== -1 || result.indexOf("duplicate") !== -1) throw new Error("duplicate_appointment");
-      throw new Error("booking_failed: " + scrubLog(result, 200));
+      throw new Error("booking_failed: " + extractLbctValidationError(result));
     }
     if (result && (result.success || result.Success)) {
       return { apptNo: result.AppointmentNo || result.apptNo || "N/A", time: date+" "+time, date, confirmed: true };
@@ -3526,28 +3572,36 @@ app.post('/lbct/login', async function(req, res) {
       cached: !force
     });
   } catch (e) {
-    res.status(401).json({ success: false, error: e.message || String(e) });
+    res.status(401).json({ success: false, error: e.message || String(e), cfChallenge: !!(e && e.cfChallenge) });
   }
 });
 
-// L2: 验证 Cookie 有效性
+// L2: 验证登录态（v8：带账号密码时走 Connector 缓存/自动登录，避免旧 cookie 失效后被误判成账号密码错误）
 app.post('/lbct/validate', async function(req, res) {
   var username = req.body && req.body.username;
   var password = req.body && req.body.password;
   var cookie = (req.body && req.body.cookie) || "";
   try {
-    var client;
-    if (cookie) {
-      client = new LBCTClientConnector({ cookie: cookie });
-    } else if (username && password) {
-      client = await getValidLbctClient(username, password, false);
-    } else {
-      return res.status(400).json({ success:false, error: "cookie or username+password required" });
+    if (username && password) {
+      // getValidLbctClient 会先用 Connector 缓存（轻量 GET /ViewMyList 校验），失效时自动 2Captcha 重登
+      var client = await getValidLbctClient(username, password, false);
+      var out = { success: true, valid: true };
+      if (client.cookieStr && client.cookieStr !== cookie) out.lbctCookie = client.cookieStr;
+      return res.json(out);
     }
-    var valid = await client.validateCookie();
-    res.json({ success: true, valid: valid });
+    if (cookie) {
+      var cookieClient = new LBCTClientConnector({ cookie: cookie });
+      var valid = await cookieClient.validateCookie();
+      if (!valid && cookieClient._cfChallenge) {
+        return res.status(409).json({ success:false, valid:false, cfChallenge:true, error: "cf_challenge: LBCT 门户触发 Cloudflare 人机验证" });
+      }
+      return res.json({ success: true, valid: valid });
+    }
+    return res.status(400).json({ success:false, error: "cookie or username+password required" });
   } catch (e) {
-    res.status(500).json({ success:false, valid:false, error: e.message || String(e) });
+    var cf = !!(e && (e.cfChallenge || isCfChallengeHtml(e.message || String(e))));
+    var code = cf ? 409 : ((e && e.code) || 500);
+    res.status(code).json({ success:false, valid:false, error: e.message || String(e), cfChallenge: cf });
   }
 });
 
@@ -3586,7 +3640,7 @@ app.post('/lbct/appointments', async function(req, res) {
     res.json(resp);
   } catch (e) {
     var code = (e && e.code) || 500;
-    res.status(code).json({ error: e.message || String(e) });
+    res.status(code).json({ success: false, error: e.message || String(e), cfChallenge: !!(e && e.cfChallenge) });
   }
 });
 
@@ -3654,7 +3708,8 @@ app.post('/lbct/slots', async function(req, res) {
     var code = (e && e.code) || 500;
     var errResp = {
       connectorVersion: "V3-20260730b",
-      error: e.message || String(e)
+      error: e.message || String(e),
+      cfChallenge: !!(e && e.cfChallenge)
     };
     if (debug && e.stack) errResp.stack = e.stack.split("\n").slice(0, 5).join(" | ");
     res.status(code).json(errResp);
@@ -3693,7 +3748,7 @@ app.post('/lbct/book', async function(req, res) {
     res.json(resp);
   } catch (e) {
     var code = (e && e.code) || 500;
-    res.status(code).json({ error: e.message || String(e) });
+    res.status(code).json({ error: e.message || String(e), cfChallenge: !!(e && e.cfChallenge) });
   }
 });
 
